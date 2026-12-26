@@ -314,7 +314,13 @@ __attribute__ ((always_inline)) inline static bool writeBits(
         while((__clock_cycles() - last_mark) < T1) {
             ;
         }
-        if(b & 0x80000000L) { _GPB._GPOC = mask; }
+        if(b & 0x80000000L) {
+            _GPB._GPOC = mask;
+            // Catch short NMI that stretched a '0' bit HIGH pulse into '1' bit territory (>= 500 ns)
+            if ((__clock_cycles() - last_mark) >= (T1 + ((T2 * 2) / 5))) {
+                return true;
+            }
+        }
         b <<= 1;
 
         while((__clock_cycles() - last_mark) < (T1+T2)) {
@@ -334,9 +340,22 @@ __attribute__ ((always_inline)) inline static bool writeBits(
     return false;
 }
 
-template<uint32_t T1, uint32_t T2, uint32_t T3>
-static uint32_t IRAM_ATTR showRGBInternal_esp8266_templated(
-    const uint8_t* pixels, uint16_t num_leds, uint32_t clks_per_us, uint32_t mask)
+#if F_CPU >= 160000000L
+  // 160 MHz: FMUL=20 -> T1=40 (250ns), T2=100 (625ns), T3=60 (375ns)
+  static constexpr uint32_t _TINYLED_T1 = 40;
+  static constexpr uint32_t _TINYLED_T2 = 100;
+  static constexpr uint32_t _TINYLED_T3 = 60;
+  static constexpr uint32_t _TINYLED_CLKS_PER_US = 160;
+#else
+  // 80 MHz: FMUL=10 -> T1=20 (250ns), T2=50 (625ns), T3=30 (375ns)
+  static constexpr uint32_t _TINYLED_T1 = 20;
+  static constexpr uint32_t _TINYLED_T2 = 50;
+  static constexpr uint32_t _TINYLED_T3 = 30;
+  static constexpr uint32_t _TINYLED_CLKS_PER_US = 80;
+#endif
+
+static uint32_t IRAM_ATTR __attribute__((noinline, noclone)) showRGBInternal_esp8266(
+    const uint8_t* pixels, uint16_t num_leds, uint32_t mask)
 {
     const uint8_t* p = pixels;
     uint32_t b = *p++;
@@ -356,21 +375,21 @@ static uint32_t IRAM_ATTR showRGBInternal_esp8266_templated(
 
         for (uint16_t i = 0; i < num_leds; i++) {
             // Write first byte, read second byte
-            if (writeBits<8, T1, T2, T3>(last_mark, b, mask)) {
+            if (writeBits<8, _TINYLED_T1, _TINYLED_T2, _TINYLED_T3>(last_mark, b, mask)) {
                 _GPB._GPOC = mask;
                 return 0;
             }
             b = *p++;
 
             // Write second byte, read third byte
-            if (writeBits<8, T1, T2, T3>(last_mark, b, mask)) {
+            if (writeBits<8, _TINYLED_T1, _TINYLED_T2, _TINYLED_T3>(last_mark, b, mask)) {
                 _GPB._GPOC = mask;
                 return 0;
             }
             b = *p++;
 
             // Write third byte
-            if (writeBits<8, T1, T2, T3>(last_mark, b, mask)) {
+            if (writeBits<8, _TINYLED_T1, _TINYLED_T2, _TINYLED_T3>(last_mark, b, mask)) {
                 _GPB._GPOC = mask;
                 return 0;
             }
@@ -384,7 +403,7 @@ static uint32_t IRAM_ATTR showRGBInternal_esp8266_templated(
 
             // If interrupts took longer than 45 us, WS2812 may latch: abort and retry
             if ((int32_t)(__clock_cycles() - last_mark) > 0) {
-                if ((int32_t)(__clock_cycles() - last_mark) > (int32_t)(T1 + T2 + T3 + (45 * clks_per_us))) {
+                if ((int32_t)(__clock_cycles() - last_mark) > (int32_t)(_TINYLED_T1 + _TINYLED_T2 + _TINYLED_T3 + (45 * _TINYLED_CLKS_PER_US))) {
                     _GPB._GPOC = mask;
                     return 0;
                 }
@@ -395,22 +414,9 @@ static uint32_t IRAM_ATTR showRGBInternal_esp8266_templated(
     return __clock_cycles() - start;
 }
 
-static uint32_t IRAM_ATTR showRGBInternal_esp8266(
-    const uint8_t* pixels, uint16_t num_leds, uint32_t mask)
-{
-    uint32_t f_cpu = (uint32_t)ESP.getCpuFreqMHz() * 1000000UL;
-    if (f_cpu >= 160000000L) {
-        // 160 MHz: FMUL=20 -> T1=40, T2=100, T3=60, clks_per_us=160
-        return showRGBInternal_esp8266_templated<40, 100, 60>(pixels, num_leds, 160, mask);
-    } else {
-        // 80 MHz: FMUL=10 -> T1=20, T2=50, T3=30, clks_per_us=80
-        return showRGBInternal_esp8266_templated<20, 50, 30>(pixels, num_leds, 80, mask);
-    }
-}
-
-static void IRAM_ATTR ws2812_esp8266_send(uint8_t pin, const CRGB* leds, uint16_t num_leds,
-                                          uint8_t scale_r, uint8_t scale_g, uint8_t scale_b,
-                                          EOrder order) {
+static void ws2812_esp8266_send(uint8_t pin, const CRGB* leds, uint16_t num_leds,
+                                uint8_t scale_r, uint8_t scale_g, uint8_t scale_b,
+                                EOrder order) {
     if (num_leds == 0 || !leds) return;
 
     uint32_t mask = 1UL << pin;
@@ -443,12 +449,16 @@ static void IRAM_ATTR ws2812_esp8266_send(uint8_t pin, const CRGB* leds, uint16_
         }
     }
 
+    // Ensure data line starts LOW
+    _GPB._GPOC = mask;
+
     // FastLED-identical retry loop with NMI & Wi-Fi collision abort
-    int cnt = 3;
+    int cnt = 5;
     while ((showRGBInternal_esp8266(tx_buf, num_leds, mask) == 0) && cnt--) {
         _GPB._GPOC = mask;
         delayMicroseconds(300);
     }
+    _GPB._GPOC = mask;
 
     if (allocated) {
         free(tx_buf);
